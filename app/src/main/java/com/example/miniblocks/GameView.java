@@ -2,41 +2,64 @@ package com.example.miniblocks;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.LinearGradient;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
+import android.graphics.Shader;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ConcurrentLinkedQueue;
 
 public class GameView extends SurfaceView implements SurfaceHolder.Callback, Runnable {
-    static final int H = 128, CW = 16;
-    // 0 air,1 grass,2 dirt,3 stone,4 wood,5 leaves,6 coal,7 iron,8 sand,9 bedrock
-    static final int[] COL = {0, 0xFF5FA83A, 0xFF8B5A2B, 0xFF7D7D7D, 0xFF6B4A1F,
-            0xFF2F7D32, 0xFF2B2B2B, 0xFFC9A27A, 0xFFD9D3C7, 0xFF111111};
+    static final int H = 128, CW = 16, NB = 12;
+    // 0 air,1 grass,2 dirt,3 stone,4 wood,5 leaves,6 coal,7 iron,8 sand,9 bedrock,10 planks,11 cobble
+    static final float[] TIME = {0, .5f, .4f, 1.2f, 1.0f, .15f, 1.6f, 2f, .4f, 0, .8f, 1.2f};
+    static final int[] HOT = {2, 11, 4, 10, 5, 8, 6, 7};
+    static final String[] HEART = {" XX XX ", "XXXXXXX", "XXXXXXX", " XXXXX ", "  XXX  ", "   X   "};
 
     final HashMap<Integer, byte[]> chunks = new HashMap<>();
     final HashMap<Integer, HashMap<Integer, Byte>> mods = new HashMap<>();
     final HashMap<Integer, Integer> hc = new HashMap<>();
-    final int[] inv = new int[9];
+    final int[] inv = new int[NB];
     int seed, sel = 2;
     volatile boolean placeMode = false;
 
     float px, py, vx, vy;
     boolean ground;
+    int facing = 1;
+    float animT = 0, health = 20, regenT = 0, deadT = 0, clock = 0;
     volatile boolean kl, kr, kj;
+
+    // mining
+    volatile boolean touching;
+    volatile float touchX, touchY;
+    int mineX, mineY;
+    boolean hadTarget, mining;
+    float mineProg;
 
     int w, h;
     float ts;
-    RectF bl = new RectF(), br = new RectF(), bj = new RectF(), bm = new RectF();
-    final RectF[] slots = new RectF[9];
+    RectF bl = new RectF(), br = new RectF(), bj = new RectF(), bm = new RectF(), bc = new RectF();
+    final RectF[] slots = new RectF[HOT.length];
 
     final Paint p = new Paint();
+    final Paint pb = new Paint();
+    final Paint skyPaint = new Paint();
+    final Rect src = new Rect(0, 0, 16, 16);
+    final RectF dst = new RectF();
+    final Bitmap[] tex = new Bitmap[NB];
+    final Bitmap[] crack = new Bitmap[5];
+    Bitmap wall;
+
     final ConcurrentLinkedQueue<float[]> taps = new ConcurrentLinkedQueue<>();
     long lastTile = Long.MIN_VALUE;
 
@@ -48,10 +71,150 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         super(ctx);
         getHolder().addCallback(this);
         prefs = ctx.getSharedPreferences("miniblocks", Context.MODE_PRIVATE);
-        for (int i = 0; i < 9; i++) slots[i] = new RectF();
+        for (int i = 0; i < slots.length; i++) slots[i] = new RectF();
         load();
         if (py == 0) py = height((int) Math.floor(px)) - 3;
         p.setAntiAlias(false);
+        pb.setAntiAlias(false);
+        pb.setFilterBitmap(false);
+        makeTextures();
+    }
+
+    // ------------------------------------------------ textures (original pixel art, generated)
+    static int cl(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+    static int rgb(int r, int g, int b) { return 0xFF000000 | (cl(r) << 16) | (cl(g) << 8) | cl(b); }
+    static int shade(int c, int d) { return rgb(((c >> 16) & 255) + d, ((c >> 8) & 255) + d, (c & 255) + d); }
+
+    void makeTextures() {
+        for (int id = 1; id < NB; id++) tex[id] = Bitmap.createBitmap(texPixels(id), 16, 16, Bitmap.Config.ARGB_8888);
+        int[] wp = texPixels(3);
+        for (int i = 0; i < 256; i++) wp[i] = shade(wp[i], -62);
+        wall = Bitmap.createBitmap(wp, 16, 16, Bitmap.Config.ARGB_8888);
+
+        int[] pathX = new int[100], pathY = new int[100];
+        Random r = new Random(5);
+        int x = 8, y = 8;
+        for (int k = 0; k < 100; k++) {
+            x = Math.max(0, Math.min(15, x + r.nextInt(3) - 1));
+            y = Math.max(0, Math.min(15, y + r.nextInt(3) - 1));
+            if (k % 20 == 19) { x = 3 + r.nextInt(10); y = 3 + r.nextInt(10); }
+            pathX[k] = x; pathY[k] = y;
+        }
+        for (int s = 0; s < 5; s++) {
+            int[] cp = new int[256];
+            for (int k = 0; k < (s + 1) * 20; k++) cp[pathY[k] * 16 + pathX[k]] = 0xB0000000;
+            crack[s] = Bitmap.createBitmap(cp, 16, 16, Bitmap.Config.ARGB_8888);
+        }
+    }
+
+    int[] texPixels(int id) {
+        int[] px = new int[256];
+        Random r = new Random(id * 7919L + 13);
+        switch (id) {
+            case 1: grass(px, r); break;
+            case 2: dirt(px, r); break;
+            case 3: stone(px, r); break;
+            case 4: wood(px, r); break;
+            case 5: leaves(px, r); break;
+            case 6: stone(px, r); blobs(px, r, 30, 30, 34); break;
+            case 7: stone(px, r); blobs(px, r, 214, 172, 146); break;
+            case 8: sand(px, r); break;
+            case 9: bedrock(px, r); break;
+            case 10: planks(px, r); break;
+            default: cobble(px, r); break;
+        }
+        return px;
+    }
+
+    void dirt(int[] px, Random r) {
+        for (int i = 0; i < 256; i++) { int v = r.nextInt(25) - 12; px[i] = rgb(134 + v, 96 + v, 67 + v); }
+        for (int k = 0; k < 12; k++) { int i = r.nextInt(256); px[i] = shade(px[i], -28); }
+        for (int k = 0; k < 8; k++) { int i = r.nextInt(256); px[i] = shade(px[i], 18); }
+    }
+
+    void grass(int[] px, Random r) {
+        dirt(px, r);
+        for (int x = 0; x < 16; x++) {
+            int depth = 3 + r.nextInt(2);
+            for (int y = 0; y < depth; y++) {
+                int v = r.nextInt(21) - 10;
+                int c = rgb(95 + v, 168 + v, 58 + v);
+                if (y == depth - 1) c = shade(c, -22);
+                px[y * 16 + x] = c;
+            }
+        }
+    }
+
+    void stone(int[] px, Random r) {
+        for (int i = 0; i < 256; i++) { int g = 128 + r.nextInt(17) - 8; px[i] = rgb(g, g, g + 2); }
+        for (int k = 0; k < 4; k++) {
+            int x = r.nextInt(12), y = r.nextInt(14);
+            boolean hor = r.nextBoolean();
+            for (int j = 0; j < 4; j++) {
+                int xx = hor ? x + j : x, yy = hor ? y : y + j;
+                if (xx < 16 && yy < 16) px[yy * 16 + xx] = shade(px[yy * 16 + xx], -30);
+            }
+        }
+    }
+
+    void blobs(int[] px, Random r, int R, int G, int B) {
+        for (int k = 0; k < 6; k++) {
+            int cx = 1 + r.nextInt(13), cy = 1 + r.nextInt(13);
+            for (int dx = 0; dx < 2; dx++)
+                for (int dy = 0; dy < 2; dy++)
+                    if (r.nextInt(4) > 0) { int v = r.nextInt(16) - 8; px[(cy + dy) * 16 + cx + dx] = rgb(R + v, G + v, B + v); }
+        }
+    }
+
+    void wood(int[] px, Random r) {
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int v = r.nextInt(11) - 5;
+                if (x % 4 == 0) v -= 24;
+                if (x % 4 == 2) v += 8;
+                px[y * 16 + x] = rgb(100 + v, 78 + v, 48 + v);
+            }
+        for (int k = 0; k < 3; k++) { int i = r.nextInt(256); px[i] = shade(px[i], -35); }
+    }
+
+    void leaves(int[] px, Random r) {
+        for (int i = 0; i < 256; i++) {
+            if (r.nextInt(100) < 14) { px[i] = 0; continue; }
+            int v = r.nextInt(50) - 25;
+            px[i] = rgb(46 + v, 120 + v, 38 + v);
+        }
+    }
+
+    void sand(int[] px, Random r) {
+        for (int i = 0; i < 256; i++) { int v = r.nextInt(17) - 8; px[i] = rgb(219 + v, 207 + v, 163 + v); }
+        for (int k = 0; k < 10; k++) { int i = r.nextInt(256); px[i] = shade(px[i], -22); }
+    }
+
+    void bedrock(int[] px, Random r) {
+        for (int i = 0; i < 256; i++) { int g = 30 + r.nextInt(60); px[i] = rgb(g, g, g); }
+    }
+
+    void planks(int[] px, Random r) {
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int v = r.nextInt(9) - 4;
+                if (y % 4 == 3) v -= 35;
+                int seam = ((y / 4) % 2 == 0) ? 7 : 2;
+                if (x == seam && y % 4 != 3) v -= 25;
+                if (r.nextInt(14) == 0) v += 14;
+                px[y * 16 + x] = rgb(157 + v, 129 + v, 78 + v);
+            }
+    }
+
+    void cobble(int[] px, Random r) {
+        for (int y = 0; y < 16; y++)
+            for (int x = 0; x < 16; x++) {
+                int row = y / 5, off = (row % 2) * 4;
+                int cell = row * 4 + (x + off) / 8;
+                int g = 120 + (((cell * 53) % 31) - 15) + r.nextInt(9) - 4;
+                if (y % 5 == 4 || (x + off) % 8 == 7) g -= 45;
+                px[y * 16 + x] = rgb(g, g, g);
+            }
     }
 
     // ------------------------------------------------ save / load
@@ -64,7 +227,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         String is = prefs.getString("inv", null);
         if (is != null) {
             String[] a = is.split(",");
-            for (int i = 0; i < a.length && i < 9; i++) inv[i] = Integer.parseInt(a[i]);
+            for (int i = 0; i < a.length && i < NB; i++) inv[i] = Integer.parseInt(a[i]);
         }
         String ms = prefs.getString("mods", "");
         if (!ms.isEmpty()) {
@@ -84,7 +247,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 sb.append(x).append(',').append(y).append(',').append(e.getValue()).append(';');
             }
         StringBuilder is = new StringBuilder();
-        for (int i = 0; i < 9; i++) is.append(i > 0 ? "," : "").append(inv[i]);
+        for (int i = 0; i < NB; i++) is.append(i > 0 ? "," : "").append(inv[i]);
         prefs.edit().putInt("seed", seed).putFloat("px", px).putFloat("py", py)
                 .putInt("sel", sel).putString("inv", is.toString())
                 .putString("mods", sb.toString()).apply();
@@ -180,7 +343,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         putMod(x, y, (byte) v);
     }
 
-    // ------------------------------------------------ physics
+    // ------------------------------------------------ game logic
     boolean collides(float x, float y) {
         int x0 = (int) Math.floor(x - .3f), x1 = (int) Math.floor(x + .3f - 1e-4f);
         int y0 = (int) Math.floor(y - 1.8f), y1 = (int) Math.floor(y - 1e-4f);
@@ -189,12 +352,23 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         return false;
     }
 
+    void respawn() {
+        px = 0.5f;
+        py = height(0) - 3;
+        vx = vy = 0;
+        health = 20;
+        deadT = 1.8f;
+    }
+
     void update(float dt) {
-        // world taps
+        clock += dt;
+        if (deadT > 0) deadT -= dt;
         float[] t;
         while ((t = taps.poll()) != null) worldTap(t[0], t[1], t[2] > 0);
 
         vx = ((kr ? 1 : 0) - (kl ? 1 : 0)) * 5f;
+        if (kr && !kl) facing = 1;
+        if (kl && !kr) facing = -1;
         if (kj && ground) { vy = -9.5f; ground = false; }
         vy = Math.min(vy + 28f * dt, 25f);
 
@@ -206,14 +380,45 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         ground = false;
         if (!collides(px, ny)) py = ny;
         else {
-            if (vy > 0) { py = (float) Math.floor(ny); ground = true; }
-            else py = (float) Math.floor(ny - 1.8f) + 1f + 1.8f;
+            if (vy > 0) {
+                if (vy > 13) health -= (float) Math.ceil((vy - 13) * 2);
+                py = (float) Math.floor(ny);
+                ground = true;
+            } else py = (float) Math.floor(ny - 1.8f) + 1f + 1.8f;
             vy = 0;
         }
         if (py > H + 10) { py = height((int) Math.floor(px)) - 3; vy = 0; }
+
+        if (vx != 0 && ground) animT += dt * 12f; else if (ground) animT = 0;
+        regenT += dt;
+        if (regenT > 3f) { regenT = 0; if (health < 20) health += 1; }
+        if (health <= 0) respawn();
+
+        // mining (hold finger on a block)
+        mining = false;
+        if (touching && !placeMode) {
+            int tx = (int) Math.floor((touchX - w / 2f) / ts + px);
+            int ty = (int) Math.floor((touchY - h / 2f) / ts + py - .9f);
+            float dx = tx + .5f - px, dy = ty + .5f - (py - .9f);
+            int b = get(tx, ty);
+            if (b > 0 && b != 9 && dx * dx + dy * dy <= 36) {
+                if (!hadTarget || tx != mineX || ty != mineY) { mineX = tx; mineY = ty; mineProg = 0; }
+                hadTarget = true;
+                mining = true;
+                mineProg += dt;
+                if (mineProg >= TIME[b]) {
+                    set(tx, ty, 0);
+                    inv[b == 1 ? 2 : (b == 3 ? 11 : b)]++;
+                    mineProg = 0;
+                    hadTarget = false;
+                    mining = false;
+                }
+            } else { hadTarget = false; mineProg = 0; }
+        } else { hadTarget = false; mineProg = 0; }
     }
 
     void worldTap(float sx, float sy, boolean fresh) {
+        if (!placeMode) return;
         int tx = (int) Math.floor((sx - w / 2f) / ts + px);
         int ty = (int) Math.floor((sy - h / 2f) / ts + py - .9f);
         long key = ((long) tx << 32) | (ty & 0xffffffffL);
@@ -222,13 +427,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         lastTile = key;
         float dx = tx + .5f - px, dy = ty + .5f - (py - .9f);
         if (dx * dx + dy * dy > 36) return;
-        int b = get(tx, ty);
-        if (!placeMode) {
-            if (b > 0 && b != 9) {
-                set(tx, ty, 0);
-                inv[b == 1 ? 2 : b]++;
-            }
-        } else if (b == 0 && inv[sel] > 0) {
+        if (get(tx, ty) == 0 && inv[sel] > 0) {
             boolean overlap = tx + 1 > px - .3f && tx < px + .3f && ty + 1 > py - 1.8f && ty < py;
             if (!overlap) { set(tx, ty, sel); inv[sel]--; }
         }
@@ -238,7 +437,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     @Override
     public boolean onTouchEvent(MotionEvent e) {
         int a = e.getActionMasked(), ai = e.getActionIndex();
-        boolean l = false, r = false, j = false;
+        boolean l = false, r = false, j = false, world = false;
         if (a != MotionEvent.ACTION_CANCEL) {
             for (int i = 0; i < e.getPointerCount(); i++) {
                 if ((a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP) && i == ai) continue;
@@ -249,25 +448,51 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 else if (br.contains(x, y)) r = true;
                 else if (bj.contains(x, y)) j = true;
                 else if (bm.contains(x, y)) { if (fresh) placeMode = !placeMode; }
+                else if (bc.contains(x, y)) { if (fresh && inv[4] > 0) { inv[4]--; inv[10] += 4; } }
                 else {
                     int s = slotAt(x, y);
                     if (s > 0) { if (fresh) { sel = s; placeMode = true; } }
-                    else if (fresh || move) taps.add(new float[]{x, y, fresh ? 1 : 0});
+                    else {
+                        world = true;
+                        touchX = x; touchY = y;
+                        if (fresh || move) taps.add(new float[]{x, y, fresh ? 1 : 0});
+                    }
                 }
             }
         }
         kl = l; kr = r; kj = j;
+        touching = world;
         return true;
     }
 
     int slotAt(float x, float y) {
-        for (int i = 1; i <= 8; i++) if (slots[i].contains(x, y)) return i;
+        for (int i = 0; i < HOT.length; i++) if (slots[i].contains(x, y)) return HOT[i];
         return 0;
     }
 
     // ------------------------------------------------ rendering
+    void tile(Canvas c, Bitmap b, float sx, float sy) {
+        dst.set(sx, sy, sx + ts + 1, sy + ts + 1);
+        c.drawBitmap(b, src, dst, pb);
+    }
+
     void render(Canvas c) {
-        c.drawColor(0xFF8CC8FF);
+        c.drawRect(0, 0, w, h, skyPaint);
+        // sun
+        p.setColor(0xFFFFF3A0);
+        c.drawRect(w * .78f - ts * .8f, h * .1f - ts * .8f, w * .78f + ts * .8f, h * .1f + ts * .8f, p);
+        p.setColor(0xFFFFE05A);
+        c.drawRect(w * .78f - ts * .55f, h * .1f - ts * .55f, w * .78f + ts * .55f, h * .1f + ts * .55f, p);
+        // clouds
+        p.setColor(0xCCFFFFFF);
+        float span = w + 400;
+        for (int i = 0; i < 5; i++) {
+            float x = (((i * span / 5f - px * ts * .12f + clock * ts * .15f) % span) + span) % span - 200;
+            float y = h * .08f + (i % 3) * h * .09f;
+            c.drawRect(x, y + ts * .3f, x + ts * 3f, y + ts * .75f, p);
+            c.drawRect(x + ts * .6f, y, x + ts * 2.2f, y + ts * .45f, p);
+        }
+
         float cx = px, cy = py - .9f;
         int x0 = (int) Math.floor(cx - w / 2f / ts) - 1, x1 = (int) Math.ceil(cx + w / 2f / ts) + 1;
         int y0 = Math.max(0, (int) Math.floor(cy - h / 2f / ts) - 1);
@@ -277,15 +502,11 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
             int hh = height(x);
             for (int y = y0; y <= y1; y++) {
                 int b = get(x, y);
-                if (b == 0) continue;
                 float sy = (y - cy) * ts + h / 2f;
-                p.setColor(COL[b]);
-                c.drawRect(sx, sy, sx + ts + 1, sy + ts + 1, p);
-                if (b == 6 || b == 7) {
-                    p.setColor(b == 6 ? 0xFF000000 : 0xFFE8B48A);
-                    c.drawRect(sx + ts * .2f, sy + ts * .25f, sx + ts * .4f, sy + ts * .45f, p);
-                    c.drawRect(sx + ts * .6f, sy + ts * .55f, sx + ts * .8f, sy + ts * .75f, p);
-                }
+                if (b == 0) {
+                    if (y < hh) continue;
+                    tile(c, wall, sx, sy);
+                } else tile(c, tex[b], sx, sy);
                 int d = y - hh - 2;
                 if (d > 0) {
                     p.setColor(Color.argb((int) (Math.min(.7f, d / 70f) * 255), 0, 0, 0));
@@ -293,15 +514,91 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 }
             }
         }
-        // player
-        float sx = w / 2f - .3f * ts, sy = h / 2f - .9f * ts;
-        p.setColor(0xFF2A6FD6);
-        c.drawRect(sx, sy + .6f * ts, sx + .6f * ts, sy + 1.8f * ts, p);
-        p.setColor(0xFFF1C27D);
-        c.drawRect(sx, sy, sx + .6f * ts, sy + .6f * ts, p);
+        // mining crack + selection box
+        if (mining) {
+            int b = get(mineX, mineY);
+            if (b > 0) {
+                float sx = (mineX - cx) * ts + w / 2f, sy = (mineY - cy) * ts + h / 2f;
+                int st = Math.max(0, Math.min(4, (int) (mineProg / TIME[b] * 5)));
+                tile(c, crack[st], sx, sy);
+                p.setStyle(Paint.Style.STROKE);
+                p.setStrokeWidth(3);
+                p.setColor(0xCCFFFFFF);
+                c.drawRect(sx, sy, sx + ts, sy + ts, p);
+                p.setStyle(Paint.Style.FILL);
+            }
+        }
+        drawPlayer(c);
+        drawHud(c);
+    }
+
+    void rect(Canvas c, float x, float y, float rw, float rh, int col) {
+        p.setColor(col);
+        c.drawRect(x, y, x + rw, y + rh, p);
+    }
+
+    void drawPlayer(Canvas c) {
+        float u = ts * .075f;
+        float left = w / 2f - 4 * u, top = h / 2f - 12 * u;
+        float sw = (float) Math.sin(animT) * 2.5f * u;
+        // back leg, back arm
+        rect(c, left + 1 * u - sw, top + 16 * u, 3.5f * u, 8 * u, 0xFF232C6B);
+        rect(c, left + 1 * u - sw, top + 22 * u, 3.5f * u, 2 * u, 0xFF2B2B2B);
+        rect(c, left + 2.5f * u + sw, top + 7 * u, 3 * u, 6 * u, 0xFF2F7E3B);
+        rect(c, left + 2.5f * u + sw, top + 13 * u, 3 * u, 3 * u, 0xFFD2A070);
+        // front leg
+        rect(c, left + 3.5f * u + sw, top + 16 * u, 3.5f * u, 8 * u, 0xFF2E3A8C);
+        rect(c, left + 3.5f * u + sw, top + 22 * u, 3.5f * u, 2 * u, 0xFF333333);
+        // torso
+        rect(c, left + 1 * u, top + 7 * u, 6 * u, 9 * u, 0xFF3FA34D);
+        rect(c, left + 1 * u, top + 15 * u, 6 * u, 1 * u, 0xFF6B4A1F);
+        // head
+        rect(c, left, top, 8 * u, 7 * u, 0xFFE8B98A);
+        rect(c, left, top, 8 * u, 2.5f * u, 0xFF9A4B1F);
+        if (facing > 0) rect(c, left, top, 2.5f * u, 5 * u, 0xFF9A4B1F);
+        else rect(c, left + 5.5f * u, top, 2.5f * u, 5 * u, 0xFF9A4B1F);
+        float ex = facing > 0 ? left + 4.8f * u : left + 1.7f * u;
+        rect(c, ex, top + 3.2f * u, 1.6f * u, 1.6f * u, 0xFFFFFFFF);
+        rect(c, facing > 0 ? ex + .8f * u : ex, top + 3.4f * u, .8f * u, 1.2f * u, 0xFF2A2A55);
+        // front arm (swings; raised while mining)
+        float armY = mining ? (float) Math.sin(clock * 14f) * 2f * u : 0;
+        rect(c, left + 2.5f * u - sw, top + 7 * u + armY, 3 * u, 6 * u, 0xFF3FA34D);
+        rect(c, left + 2.5f * u - sw, top + 13 * u + armY, 3 * u, 3 * u, 0xFFE8B98A);
+    }
+
+    void heartCells(Canvas c, float x, float y, float u, int col, int c0, int c1) {
+        p.setColor(col);
+        for (int r = 0; r < HEART.length; r++)
+            for (int k = c0; k < c1; k++)
+                if (HEART[r].charAt(k) == 'X') c.drawRect(x + k * u, y + r * u, x + (k + 1) * u, y + (r + 1) * u, p);
+    }
+
+    void text(Canvas c, String s, float x, float y) {
         p.setColor(0xFF000000);
-        float ex = sx + (kl ? .1f : .35f) * ts;
-        c.drawRect(ex, sy + .2f * ts, ex + .12f * ts, sy + .32f * ts, p);
+        c.drawText(s, x + 2, y + 2, p);
+        p.setColor(Color.WHITE);
+        c.drawText(s, x, y, p);
+    }
+
+    void drawHud(Canvas c) {
+        // hearts
+        float hu = ts * .06f, hx = 12, hy = ts * .75f;
+        for (int i = 0; i < 10; i++) {
+            float x = hx + i * 9 * hu;
+            heartCells(c, x - hu, hy, hu, 0xFF000000, 0, 7);
+            heartCells(c, x + hu, hy, hu, 0xFF000000, 0, 7);
+            heartCells(c, x, hy - hu, hu, 0xFF000000, 0, 7);
+            heartCells(c, x, hy + hu, hu, 0xFF000000, 0, 7);
+            heartCells(c, x, hy, hu, 0xFF3A3A3A, 0, 7);
+            int hp = (int) health;
+            if (hp >= 2 * i + 2) {
+                heartCells(c, x, hy, hu, 0xFFE02020, 0, 7);
+                rect(c, x + hu, hy + hu, hu, hu, 0xFFFF8A8A);
+            } else if (hp == 2 * i + 1) heartCells(c, x, hy, hu, 0xFFE02020, 0, 4);
+        }
+        p.setTextAlign(Paint.Align.LEFT);
+        p.setTextSize(ts * .35f);
+        text(c, "X " + (int) Math.floor(px) + "   Y " + (int) (H - py), 12, ts * .5f);
 
         // buttons
         p.setTextAlign(Paint.Align.CENTER);
@@ -309,33 +606,35 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
         btn(c, bl, "<", kl);
         btn(c, br, ">", kr);
         btn(c, bj, "^", kj);
-        p.setTextSize(ts * .4f);
+        p.setTextSize(ts * .38f);
         btn(c, bm, placeMode ? "PLACE" : "MINE", false);
+        btn(c, bc, "WOOD>PLANKS", false);
 
         // hotbar
-        p.setTextSize(ts * .35f);
-        for (int i = 1; i <= 8; i++) {
+        p.setTextSize(ts * .34f);
+        for (int i = 0; i < HOT.length; i++) {
             RectF s = slots[i];
-            p.setColor(0x66000000);
+            int id = HOT[i];
+            p.setColor(0x99000000);
             c.drawRect(s, p);
-            p.setColor(COL[i]);
-            c.drawRect(s.left + 8, s.top + 8, s.right - 8, s.bottom - 8, p);
-            p.setColor(i == sel ? 0xFFFFE14D : 0x88FFFFFF);
+            dst.set(s.left + 8, s.top + 8, s.right - 8, s.bottom - 8);
+            c.drawBitmap(tex[id], src, dst, pb);
             p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(i == sel ? 6 : 3);
+            p.setStrokeWidth(id == sel ? 6 : 3);
+            p.setColor(id == sel ? 0xFFFFE14D : 0xAAFFFFFF);
             c.drawRect(s, p);
             p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.WHITE);
-            c.drawText(String.valueOf(inv[i]), s.right - ts * .25f, s.bottom - 4, p);
+            text(c, String.valueOf(inv[id]), s.right - ts * .25f, s.bottom - 5);
         }
-        p.setTextAlign(Paint.Align.LEFT);
-        p.setTextSize(ts * .35f);
-        p.setColor(Color.WHITE);
-        c.drawText("X " + (int) Math.floor(px) + "  Y " + (int) (H - py), 12, ts * .5f, p);
+        if (deadT > 0) {
+            p.setTextSize(ts * 1.2f);
+            p.setColor(0xFFCC2222);
+            c.drawText("You died", w / 2f, h * .4f, p);
+        }
     }
 
     void btn(Canvas c, RectF r, String t, boolean on) {
-        p.setColor(on ? 0x88FFFFFF : 0x44FFFFFF);
+        p.setColor(on ? 0x99FFFFFF : 0x55FFFFFF);
         c.drawRoundRect(r, 16, 16, p);
         p.setColor(Color.WHITE);
         c.drawText(t, r.centerX(), r.centerY() + p.getTextSize() * .35f, p);
@@ -353,13 +652,16 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     public void surfaceChanged(SurfaceHolder holder, int f, int width, int height) {
         w = width; h = height;
         ts = Math.round(h / 10f);
+        skyPaint.setShader(new LinearGradient(0, 0, 0, h, 0xFF5FA8F0, 0xFFBFE3FF, Shader.TileMode.CLAMP));
         float bs = h * .2f, m = h * .03f;
         bl.set(m, h - bs - m, m + bs, h - m);
         br.set(m * 2 + bs, h - bs - m, m * 2 + bs * 2, h - m);
         bj.set(w - bs - m, h - bs - m, w - m, h - m);
         bm.set(w - bs * 1.4f - m, m, w - m, m + bs * .5f);
-        float s = h * .11f, gap = h * .01f, total = 8 * s + 7 * gap, x = (w - total) / 2f;
-        for (int i = 1; i <= 8; i++) {
+        bc.set(w - bs * 2.2f - m, m * 2 + bs * .5f, w - m, m * 2 + bs);
+        float s = h * .095f, gap = h * .008f, total = HOT.length * s + (HOT.length - 1) * gap;
+        float x = (w - total) / 2f;
+        for (int i = 0; i < HOT.length; i++) {
             slots[i].set(x, h - s - m, x + s, h - m);
             x += s + gap;
         }
