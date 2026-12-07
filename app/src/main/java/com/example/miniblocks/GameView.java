@@ -266,7 +266,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
     }
 
     // ------------------------------------------------ rendering
-    void draw(Canvas c) {
+    void render(Canvas c) {
         c.drawColor(0xFF8CC8FF);
         float cx = px, cy = py - .9f;
         int x0 = (int) Math.floor(cx - w / 2f / ts) - 1, x1 = (int) Math.ceil(cx + w / 2f / ts) + 1;
@@ -383,7 +383,7 @@ public class GameView extends SurfaceView implements SurfaceHolder.Callback, Run
                 update(dt);
                 Canvas c = getHolder().lockCanvas();
                 if (c != null) {
-                    try { draw(c); } finally { getHolder().unlockCanvasAndPost(c); }
+                    try { render(c); } finally { getHolder().unlockCanvasAndPost(c); }
                 }
             }
             if (now - lastSave > 5_000_000_000L) { save(); lastSave = now; }
